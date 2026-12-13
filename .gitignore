@@ -1,0 +1,16 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets / credentials (do not commit API keys)
+.env
+.streamlit/secrets.toml
+
+# Existing separate Git repository (goronparu/stock-simulation-app)
+株式シミュレーション試作/
