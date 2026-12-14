@@ -2486,7 +2486,7 @@ def run_triple_backtest(
 # 全3エンジンの判断結果を「4ステップ思考プロセス + 最終判断」形式で統一表示する
 # Pythonの"step"は計算過程の記録、LLMの"step"は自然言語推論（本物のXAI）
 # ==============================================================================
-def render_xai_result(res: dict, engine_label: str, engine_color: str):
+def render_xai_result(res: dict, engine_label: str, engine_color: str, key_prefix: str = ""):
     """エンジンの判断結果をXAI形式で表示するユーティリティ"""
     if res.get("status") != "ok":
         st.error(f"{engine_label}: {res.get('message','エラー')}")
@@ -2501,7 +2501,10 @@ def render_xai_result(res: dict, engine_label: str, engine_color: str):
     st.caption(f"確信度: {conf*100:.0f}% / テクニカル: {res.get('tech_score',50)}点 / ファンダ: {res.get('fund_score',50)}点")
 
     # XAI: 4ステップ思考プロセス
-    with st.expander("🧠 思考プロセスを見る (XAI)", expanded=True):
+    exp_kwargs = {"expanded": True}
+    if key_prefix:
+        exp_kwargs["key"] = f"{key_prefix}_xai_exp"
+    with st.expander("🧠 思考プロセスを見る (XAI)", **exp_kwargs):
         steps = [
             ("1️⃣ テクニカル分析", res.get("step1_technical","—"), "#F59E0B"),
             ("2️⃣ ニュース分析", res.get("step2_news","—"), "#3B82F6"),
@@ -3209,68 +3212,124 @@ with tab_scan:
             columns={"ticker":"銘柄","market":"市場","price":"現在値","chg_pct":"前日比%","rsi":"RSI","sma_diff":"SMA乖離%","py_action":"Python判断","py_score":"テクニカル得点","py_reason":"根拠"}),
             use_container_width=True, height=320)
 
-    # 個別3者比較
+    # 個別3者比較（複数銘柄・縦並び比較対応）
     st.divider()
-    st.subheader(f"🤖 個別銘柄 3者リアルタイム比較: {ticker_input}")
-    df_ind, _ = fetch_stock_data(ticker_input, days=period_days)
-    if df_ind is not None and not df_ind.empty:
-        rag_ol_str, top_ol_docs = get_rag_context_ollama(ticker_input, all_docs, top_k=4)
-        rag_cl_str, top_cl_docs = get_rag_context_cloud(ticker_input, all_docs, top_k=4)
-        rag_all_str, top_all_docs, lt_sum, lt_score = get_rag_context(ticker_input, all_docs, top_k=4)
+    st.subheader("🤖 個別銘柄 3者リアルタイム比較（複数銘柄対応）")
 
-        lat = df_ind.iloc[-1]
-        lp = float(lat["Close"]); ls = float(lat["SMA20"]) if pd.notna(lat["SMA20"]) else lp; lr = float(lat["RSI"]) if pd.notna(lat["RSI"]) else 50.0
+    available_cmp_tickers = list(dict.fromkeys(([ticker_input.strip().upper()] if ticker_input.strip() else []) + watchlist))
+    selected_cmp_tickers = st.multiselect(
+        "比較する銘柄を選択（複数選択で縦並び比較）",
+        options=available_cmp_tickers,
+        default=available_cmp_tickers[:1],
+        key="cmp_selected_tickers",
+        help="複数銘柄を選択すると、銘柄ごとに枠で区切ってチャート・RAGニュース・3エンジン比較を縦並び表示します。"
+    )
 
-        fig2 = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.07)
-        fig2.add_trace(go.Candlestick(x=df_ind.index, open=df_ind["Open"], high=df_ind["High"], low=df_ind["Low"], close=df_ind["Close"], name="株価"), row=1, col=1)
-        fig2.add_trace(go.Scatter(x=df_ind.index, y=df_ind["SMA20"], name="SMA20", line=dict(color="#F59E0B")), row=1, col=1)
-        fig2.add_trace(go.Scatter(x=df_ind.index, y=df_ind["RSI"], name="RSI", line=dict(color="#3B82F6")), row=2, col=1)
-        fig2.add_hline(y=70, line_dash="dash", line_color="#EF4444", row=2, col=1)
-        fig2.add_hline(y=30, line_dash="dash", line_color="#10B981", row=2, col=1)
-        fig2.update_layout(height=340, margin=dict(l=5, r=5, t=15, b=5), xaxis_rangeslider_visible=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#888888"), legend=dict(bgcolor="rgba(0,0,0,0)"))
-        st.plotly_chart(fig2, use_container_width=True)
+    if "cmp_ai_cache" not in st.session_state:
+        st.session_state["cmp_ai_cache"] = {}
 
-        with st.expander("📚 AIが判断に参照するニュース（ベクトル検索 RAG結果）", expanded=False):
-            rt_ol, rt_cl, rt_all = st.tabs(["🖥️ Ollama用 (企業IR/適時開示)", "☁️ クラウド用 (大局マクロ/世界情勢)", "🌐 DB全体検索"])
-            with rt_ol:
-                st.caption("対象企業の一次IR（PR TIMES等）や個別ニュースを優先抽出")
-                _render_rag_cards(top_ol_docs)
-            with rt_cl:
-                st.caption("NHK経済、Yahoo!ビジネス、日米市況、為替・金利・世界情勢を優先抽出")
-                _render_rag_cards(top_cl_docs)
-            with rt_all:
-                st.markdown(f'<div class="longterm-box">{lt_sum}</div>', unsafe_allow_html=True)
-                _render_rag_cards(top_all_docs)
+    if not selected_cmp_tickers:
+        st.info("比較したい銘柄を上のリストから1つ以上選択してください。")
+    else:
+        for ticker in selected_cmp_tickers:
+            with st.container(border=True, key=f"cmp_box_{ticker}"):
+                df_ind, err_ind = fetch_stock_data(ticker, days=period_days)
+                if df_ind is None or df_ind.empty:
+                    st.markdown(f"### 📈 {ticker}")
+                    st.warning(f"⚠️ {ticker} の株価データを取得できませんでした: {err_ind or 'データなし'}")
+                    continue
 
-        if st.button("🚀 3者一括リアルタイム比較 (XAI 思考プロセス付き)", type="primary", use_container_width=True, key="cmp_btn"):
-            r1, r2, r3 = st.columns(3)
-            with r1:
-                st.markdown("**⚙️ Pythonプログラム（純テクニカル）**")
-                st.caption("ニュース文章は一切見ない。RSI/SMAの数値計算のみ。")
-                p_res = query_python(lp, ls, lr, strategy=strategy)
-                render_xai_result(p_res, "Python", "#F59E0B")
-            with r2:
-                st.markdown(f"**🖥️ Ollama ({ollama_model})（企業IR・ミクロ型）**")
-                st.caption("個別企業のIR適時開示・事業発表を読んで自然言語推論。")
-                with st.spinner(f"GPU推論中... (最大{ollama_timeout}秒)"):
-                    l_res = query_ollama(
-                        ollama_model, ticker_input, lp, ls, lr, rag_ol_str, strategy,
-                        timeout=ollama_timeout, disable_thinking=ollama_disable_thinking
+                lat = df_ind.iloc[-1]
+                lp = float(lat["Close"])
+                ls = float(lat["SMA20"]) if pd.notna(lat["SMA20"]) else lp
+                lr = float(lat["RSI"]) if pd.notna(lat["RSI"]) else 50.0
+                sma_diff_cur = ((lp - ls) / ls * 100.0) if ls > 0 else 0.0
+
+                st.markdown(f"### 📈 {ticker}")
+                st.caption(f"現在値: {lp:,.1f}円 / SMA20: {ls:,.1f}円 ({sma_diff_cur:+.1f}%) / RSI(14): {lr:.1f}")
+
+                rag_ol_str, top_ol_docs = get_rag_context_ollama(ticker, all_docs, top_k=4)
+                rag_cl_str, top_cl_docs = get_rag_context_cloud(ticker, all_docs, top_k=4)
+                rag_all_str, top_all_docs, lt_sum, lt_score = get_rag_context(ticker, all_docs, top_k=4)
+
+                fig2 = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.07)
+                fig2.add_trace(go.Candlestick(x=df_ind.index, open=df_ind["Open"], high=df_ind["High"], low=df_ind["Low"], close=df_ind["Close"], name="株価"), row=1, col=1)
+                fig2.add_trace(go.Scatter(x=df_ind.index, y=df_ind["SMA20"], name="SMA20", line=dict(color="#F59E0B")), row=1, col=1)
+                fig2.add_trace(go.Scatter(x=df_ind.index, y=df_ind["RSI"], name="RSI", line=dict(color="#3B82F6")), row=2, col=1)
+                fig2.add_hline(y=70, line_dash="dash", line_color="#EF4444", row=2, col=1)
+                fig2.add_hline(y=30, line_dash="dash", line_color="#10B981", row=2, col=1)
+                fig2.update_layout(height=340, margin=dict(l=5, r=5, t=15, b=5), xaxis_rangeslider_visible=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#888888"), legend=dict(bgcolor="rgba(0,0,0,0)"))
+                st.plotly_chart(fig2, use_container_width=True, key=f"cmp_chart_{ticker}")
+
+                with st.expander(f"📚 {ticker} でAIが判断に参照するニュース（ベクトル検索 RAG結果）", expanded=False, key=f"cmp_rag_exp_{ticker}"):
+                    rt_ol, rt_cl, rt_all = st.tabs(
+                        ["🖥️ Ollama用 (企業IR/適時開示)", "☁️ クラウド用 (大局マクロ/世界情勢)", "🌐 DB全体検索"],
+                        key=f"cmp_rag_tabs_{ticker}"
                     )
-                render_xai_result(l_res, "Ollama", "#10B981")
-            with r3:
-                st.markdown(f"**☁️ {cloud_provider} ({cloud_model})（大局マクロ型）**")
-                st.caption("NHK・ロイター等の世界情勢・為替・金利からマクロ波及効果を推論。")
-                if _resolve_cloud_api_keys(cloud_provider, cloud_api_key):
-                    with st.spinner(f"クラウド推論中 ({cloud_model})..."):
-                        c_res = query_cloud(
-                            cloud_provider, cloud_api_key, ticker_input, lp, ls, lr,
-                            rag_cl_str, strategy, model=cloud_model,
-                            allow_model_fallback=cloud_allow_fallback
+                    with rt_ol:
+                        st.caption("対象企業の一次IR（PR TIMES等）や個別ニュースを優先抽出")
+                        _render_rag_cards(top_ol_docs)
+                    with rt_cl:
+                        st.caption("NHK経済、Yahoo!ビジネス、日米市況、為替・金利・世界情勢を優先抽出")
+                        _render_rag_cards(top_cl_docs)
+                    with rt_all:
+                        st.markdown(f'<div class="longterm-box">{lt_sum}</div>', unsafe_allow_html=True)
+                        _render_rag_cards(top_all_docs)
+
+                if st.button(f"🚀 この銘柄の3者AI判定を実行 ({ticker})", type="primary", use_container_width=True, key=f"eval_{ticker}"):
+                    with st.spinner(f"{ticker}: Ollama / クラウドAI 推論実行中..."):
+                        l_res = query_ollama(
+                            ollama_model, ticker, lp, ls, lr, rag_ol_str, strategy,
+                            timeout=ollama_timeout, disable_thinking=ollama_disable_thinking
                         )
-                    render_xai_result(c_res, cloud_provider, "#3B82F6")
-                else:
-                    st.info("サイドバーでAPIキーを入力するとクラウドAI比較が有効になります。")
+                        c_res = None
+                        if _resolve_cloud_api_keys(cloud_provider, cloud_api_key):
+                            c_res = query_cloud(
+                                cloud_provider, cloud_api_key, ticker, lp, ls, lr,
+                                rag_cl_str, strategy, model=cloud_model,
+                                allow_model_fallback=cloud_allow_fallback
+                            )
+                        st.session_state["cmp_ai_cache"][ticker] = {
+                            "ollama": l_res,
+                            "cloud": c_res,
+                            "ollama_model": ollama_model,
+                            "cloud_provider": cloud_provider,
+                            "cloud_model": cloud_model,
+                            "strategy": strategy,
+                            "evaluated_at": datetime.now().strftime("%H:%M:%S"),
+                        }
+
+                cached_ai = st.session_state["cmp_ai_cache"].get(ticker)
+                r1, r2, r3 = st.columns(3)
+                with r1:
+                    st.markdown("**⚙️ Pythonプログラム（純テクニカル）**")
+                    st.caption("ニュース文章は一切見ない。RSI/SMAの数値計算のみ。")
+                    p_res = query_python(lp, ls, lr, strategy=strategy)
+                    render_xai_result(p_res, "Python", "#F59E0B", key_prefix=f"py_{ticker}")
+                with r2:
+                    ol_lbl = cached_ai["ollama_model"] if cached_ai else ollama_model
+                    st.markdown(f"**🖥️ Ollama ({ol_lbl})（企業IR・ミクロ型）**")
+                    st.caption("個別企業のIR適時開示・事業発表を読んで自然言語推論。")
+                    if cached_ai:
+                        render_xai_result(cached_ai["ollama"], "Ollama", "#10B981", key_prefix=f"ol_{ticker}")
+                        st.caption(f"⏱️ 実行時刻: {cached_ai.get('evaluated_at', '')} / 戦略: {cached_ai.get('strategy', '')}")
+                    else:
+                        st.info("上の「この銘柄の3者AI判定を実行」ボタンを押すと、この銘柄のみ Ollama 推論を実行・表示します。")
+                with r3:
+                    cl_prov_lbl = cached_ai["cloud_provider"] if cached_ai else cloud_provider
+                    cl_mod_lbl = cached_ai["cloud_model"] if cached_ai else cloud_model
+                    st.markdown(f"**☁️ {cl_prov_lbl} ({cl_mod_lbl})（大局マクロ型）**")
+                    st.caption("NHK・ロイター等の世界情勢・為替・金利からマクロ波及効果を推論。")
+                    if cached_ai:
+                        if cached_ai.get("cloud") is not None:
+                            render_xai_result(cached_ai["cloud"], cl_prov_lbl, "#3B82F6", key_prefix=f"cl_{ticker}")
+                            st.caption(f"⏱️ 実行時刻: {cached_ai.get('evaluated_at', '')} / 戦略: {cached_ai.get('strategy', '')}")
+                        else:
+                            st.info("実行時にAPIキーが未設定だったためスキップされました。キー設定後に再実行してください。")
+                    elif _resolve_cloud_api_keys(cloud_provider, cloud_api_key):
+                        st.info("上の「この銘柄の3者AI判定を実行」ボタンを押すと、この銘柄のみクラウドAI推論を実行・表示します。")
+                    else:
+                        st.info("サイドバーでAPIキーを入力するとクラウドAI比較が有効になります。")
 
 # ------------------------------------------------------------------------------
 # タブ3: 仕組みの透明化
